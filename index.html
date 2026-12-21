@@ -5116,6 +5116,7 @@ window.wkBridge={ready,data:()=>store,apply(files,targets){
 <button id="gLogin" style="padding:13px 24px;border:1px solid #b8a5d0;border-radius:12px;background:#fff;font-weight:700;font-size:16px;cursor:pointer">เข้าสู่ระบบด้วย Google</button>
 <p id="gMsg" style="margin:0;color:#9a4a30"></p></div>
 <button id="gOut" hidden style="position:fixed;right:10px;bottom:10px;z-index:9000;padding:6px 10px;border-radius:9px;border:1px solid #b8a5d0;background:#fff;font-size:12px">ออกจากระบบ</button>
+<div id="syncBadge" hidden role="status" style="position:fixed;left:10px;bottom:10px;z-index:9000;padding:6px 12px;border-radius:999px;border:1px solid #b8a5d0;background:#fff;color:#2f2141;font-size:12px;font-weight:700;max-width:65vw"></div>
 <script type="module">
 const config={apiKey:"AIzaSyBcNb7sBAsuzH7mkPqBhDStJ5X02p2x2uc",authDomain:"wanikani-writing.firebaseapp.com",projectId:"wanikani-writing",appId:"1:758780867552:web:f18ba2cf1659385bcef185"};
 const V='https://www.gstatic.com/firebasejs/12.0.0/';
@@ -5128,6 +5129,20 @@ const db=initializeFirestore(app,{localCache:persistentLocalCache()});
 const $=id=>document.getElementById(id), msg=t=>$('gMsg').textContent=t;
 const sent=new Map();
 let uid=null, stop=null;
+let pending=0, meta={fromCache:true,hasPendingWrites:false}, fail='', last='';
+function status(){
+  const el=$('syncBadge');
+  el.hidden=!uid;
+  const wait=pending>0||meta.hasPendingWrites;
+  let t;
+  if(fail)t='🔴 Sync ไม่สำเร็จ: '+fail;
+  else if(!navigator.onLine||meta.fromCache)t=wait?'🟠 ออฟไลน์ · รอส่งขึ้น Firebase':'🟠 ออฟไลน์ · ยังไม่ได้เชื่อมต่อ Firebase';
+  else if(wait)t='🟡 กำลัง Sync...';
+  else{last=last||new Date().toLocaleTimeString('th-TH');t='🟢 Sync แล้ว · '+last}
+  if(wait)last='';
+  el.textContent=t;
+}
+addEventListener('online',status);addEventListener('offline',status);
 
 $('gLogin').onclick=()=>signInWithPopup(auth,new GoogleAuthProvider()).catch(e=>msg('เข้าสู่ระบบไม่สำเร็จ: '+e.code));
 $('gOut').onclick=()=>signOut(auth).then(()=>location.reload());
@@ -5144,14 +5159,18 @@ async function push(){
     const text=JSON.stringify(body);
     if(sent.get(k)===text)continue;
     sent.set(k,text);
-    setDoc(doc(db,'users',uid,'progress',await hash(k)),body)
-      .catch(e=>{sent.delete(k);console.error('sync',e)});
+    const owner=uid;
+    pending++;status();
+    hash(k).then(id=>setDoc(doc(db,'users',owner,'progress',id),body))
+      .then(()=>{fail=''})
+      .catch(e=>{sent.delete(k);fail=e.code||e.message;console.error('sync',e)})
+      .finally(()=>{pending--;status()});
   }
 }
 window.addEventListener('wk-saved',push);
 
 onAuthStateChanged(auth,async user=>{
-  stop?.(); uid=null;
+  stop?.(); uid=null; fail=''; last=''; status();
   $('gate').style.display='flex'; $('gOut').hidden=true;
   if(!user)return;
   // ป้องกันความคืบหน้าของคนละบัญชีปนกันในเครื่องเดียว
@@ -5160,7 +5179,8 @@ onAuthStateChanged(auth,async user=>{
   localStorage.setItem('wk-owner',user.uid);
   msg('กำลังโหลดความคืบหน้า…');
   await window.wkBridge.ready;
-  stop=onSnapshot(collection(db,'users',user.uid,'progress'),snap=>{
+  stop=onSnapshot(collection(db,'users',user.uid,'progress'),{includeMetadataChanges:true},snap=>{
+    meta=snap.metadata;
     const files={}; let targets={};
     snap.forEach(d=>{
       const x=d.data();
@@ -5170,7 +5190,8 @@ onAuthStateChanged(auth,async user=>{
     window.wkBridge.apply(files,targets);
     uid=user.uid; push();
     $('gate').style.display='none'; $('gOut').hidden=false;
-  },e=>msg('โหลดข้อมูลไม่สำเร็จ: '+e.code));
+    status();
+  },e=>{fail=e.code;status();msg('โหลดข้อมูลไม่สำเร็จ: '+e.code)});
 });
 </script>
 </body></html>
