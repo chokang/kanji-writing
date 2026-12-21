@@ -934,6 +934,11 @@ button:focus-visible, select:focus-visible, a:focus-visible, summary:focus-visib
     </section>
     <footer class="site-footer">
       <span id="siteSyncStatus" role="status">กำลังโหลดความคืบหน้า…</span>
+      <div id="wkAuthBar" style="display:inline-flex;gap:8px;align-items:center;margin-left:8px;">
+        <button id="wkGoogleLoginBtn" type="button">Google Login</button>
+        <button id="wkLogoutBtn" type="button" hidden>Logout</button>
+        <span id="wkAuthUser" style="font-size:0.9em;opacity:0.85;"></span>
+      </div>
       <span><a href="https://kanjivg.tagaini.net/" target="_blank" rel="noopener">KanjiVG</a> © Ulrich Apel และผู้ร่วมพัฒนา · <a href="https://creativecommons.org/licenses/by-sa/3.0/" target="_blank" rel="noopener">CC BY-SA 3.0</a></span>
     </footer>
   </main>
@@ -5097,4 +5102,209 @@ ready.then(()=>{updateDatasetPick();runRound();renderAllProgress()});
 window.addEventListener('pagehide',()=>{if(saveTimer!==null)persistNow()});
 })();
 
-</script></body></html>
+</script>
+
+<script type="module">
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+  import {
+    getAuth, GoogleAuthProvider, onAuthStateChanged,
+    signInWithPopup, signInWithRedirect, getRedirectResult, signOut
+  } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+  import {
+    getFirestore, doc, getDoc, setDoc, serverTimestamp
+  } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+  const firebaseConfig = {
+    apiKey: "AIzaSyCw0vl1-OgFRa3C5CaA0N5DShMEPXXN3kQ",
+    authDomain: "wanikani-writing-sync.firebaseapp.com",
+    projectId: "wanikani-writing-sync",
+    storageBucket: "wanikani-writing-sync.firebasestorage.app",
+    messagingSenderId: "922337530860",
+    appId: "1:922337530860:web:60e4f397319697b16ba6c9"
+  };
+
+  const app = initializeApp(firebaseConfig);
+  const auth = getAuth(app);
+  const db = getFirestore(app);
+  const provider = new GoogleAuthProvider();
+
+  const loginBtn = document.getElementById("wkGoogleLoginBtn");
+  const logoutBtn = document.getElementById("wkLogoutBtn");
+  const userLabel = document.getElementById("wkAuthUser");
+  const syncStatus = document.getElementById("siteSyncStatus");
+
+  const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+
+  loginBtn?.addEventListener("click", async () => {
+    try {
+      if (syncStatus) syncStatus.textContent = "Cloud · กำลังเข้าสู่ระบบ...";
+      if (isMobile) {
+        await signInWithRedirect(auth, provider);
+      } else {
+        await signInWithPopup(auth, provider);
+      }
+    } catch (err) {
+      if (err?.code === "auth/popup-blocked" || err?.code === "auth/operation-not-supported-in-this-environment") {
+        await signInWithRedirect(auth, provider);
+      } else if (syncStatus) {
+        syncStatus.textContent = "Offline · ล็อกอินไม่สำเร็จ";
+      }
+    }
+  });
+
+  logoutBtn?.addEventListener("click", async () => {
+    await signOut(auth);
+  });
+
+  window.wkCloudSync = {
+    async pushState(uid, stateObj) {
+      const ref = doc(db, "users", uid, "wanikani_writing", "state");
+      await setDoc(ref, {
+        schema: stateObj.schema || "wanikani-writing-progress-v6",
+        version: stateObj.version || 1,
+        updatedAt: new Date().toISOString(),
+        serverUpdatedAt: serverTimestamp(),
+        payload: stateObj
+      }, { merge: true });
+    },
+    async pullState(uid) {
+      const ref = doc(db, "users", uid, "wanikani_writing", "state");
+      const snap = await getDoc(ref);
+      return snap.exists() ? snap.data()?.payload || null : null;
+    }
+  };
+
+  getRedirectResult(auth).catch(() => {});
+
+  onAuthStateChanged(auth, async (user) => {
+    if (user) {
+      loginBtn.hidden = true;
+      logoutBtn.hidden = false;
+      userLabel.textContent = user.email || user.displayName || "Signed in";
+      if (syncStatus) syncStatus.textContent = "Cloud · พร้อมซิงก์";
+      window.dispatchEvent(new CustomEvent("wk-auth-changed", { detail: { user } }));
+    } else {
+      loginBtn.hidden = false;
+      logoutBtn.hidden = true;
+      userLabel.textContent = "";
+      if (syncStatus) syncStatus.textContent = "Offline · ยังไม่ล็อกอิน";
+      window.dispatchEvent(new CustomEvent("wk-auth-changed", { detail: { user: null } }));
+    }
+  });
+</script>
+
+<script>
+(function(){
+  'use strict';
+  const STORE_KEY = 'wanikani-writing-progress-v6-local-backup-3';
+  const STORE_DB = 'WaniKaniWritingProgressV6-3';
+  let currentUser = null;
+  let syncTimer = null;
+  let syncing = false;
+  let pendingPush = false;
+  let suppressNextPush = false;
+
+  const setStatus = (msg) => {
+    const el = document.getElementById('siteSyncStatus');
+    if (el) el.textContent = msg;
+  };
+
+  function clearLocalCache() {
+    try { localStorage.removeItem(STORE_KEY); } catch {}
+    try {
+      if (window.indexedDB && typeof indexedDB.deleteDatabase === 'function') {
+        indexedDB.deleteDatabase(STORE_DB);
+      }
+    } catch {}
+  }
+
+  async function scheduleCloudPush(delayMs = 1200) {
+    if (!currentUser || !window.wkCloudSync) return;
+    pendingPush = true;
+    clearTimeout(syncTimer);
+    syncTimer = setTimeout(async () => {
+      if (syncing) return;
+      syncing = true;
+      try {
+        while (pendingPush && currentUser) {
+          pendingPush = false;
+          setStatus('Cloud · กำลังบันทึก...');
+          let stateObj = null;
+          try {
+            const raw = localStorage.getItem(STORE_KEY);
+            stateObj = raw ? JSON.parse(raw) : null;
+          } catch {}
+          if (stateObj) {
+            await window.wkCloudSync.pushState(currentUser.uid, stateObj);
+          }
+        }
+        setStatus('Cloud · ซิงก์ออนไลน์แล้ว');
+      } catch (e) {
+        console.error('Online sync failed:', e);
+        setStatus('Cloud · ซิงก์ไม่สำเร็จ (ตรวจสอบอินเทอร์เน็ต)');
+      } finally {
+        syncing = false;
+      }
+    }, delayMs);
+  }
+
+  // ดักการบันทึก: ถ้ายังไม่ล็อกอิน ให้บล็อกไม่ให้บันทึกค้างในเครื่อง
+  const origSetItem = localStorage.setItem.bind(localStorage);
+  localStorage.setItem = function(k, v) {
+    if (k === STORE_KEY) {
+      if (!currentUser) {
+        setStatus('Online Only · กรุณา Google Login ก่อนบันทึก');
+        return;
+      }
+      origSetItem(k, v);
+      if (!suppressNextPush) scheduleCloudPush(1200);
+      return;
+    }
+    origSetItem(k, v);
+  };
+
+  window.addEventListener('wk-auth-changed', async (ev) => {
+    const user = ev.detail?.user || null;
+    currentUser = user;
+    clearTimeout(syncTimer);
+
+    if (!user) {
+      clearLocalCache();
+      setStatus('Online Only · กรุณา Google Login');
+      return;
+    }
+
+    if (!navigator.onLine) {
+      setStatus('Online Only · ออฟไลน์ (ต้องเชื่อมต่อเน็ตเพื่อซิงก์)');
+      return;
+    }
+
+    try {
+      setStatus('Cloud · กำลังโหลดจาก Firestore...');
+      const remoteObj = await window.wkCloudSync.pullState(user.uid);
+      if (remoteObj) {
+        suppressNextPush = true;
+        origSetItem(STORE_KEY, JSON.stringify(remoteObj));
+        suppressNextPush = false;
+        setStatus('Cloud · ซิงก์ออนไลน์แล้ว (รีเฟรชเพื่ออัปเดตหน้าจอ)');
+      } else {
+        setStatus('Cloud · พร้อมใช้งาน (ยังไม่พบข้อมูลบน Cloud)');
+      }
+    } catch (e) {
+      console.error('Cloud pull failed:', e);
+      setStatus('Cloud · โหลดข้อมูลไม่สำเร็จ');
+    }
+  });
+
+  window.addEventListener('offline', () => {
+    setStatus('Online Only · ขาดการเชื่อมต่ออินเทอร์เน็ต');
+  });
+
+  window.addEventListener('online', () => {
+    if (currentUser) scheduleCloudPush(500);
+  });
+})();
+</script>
+
+</body>
+</html>
